@@ -59,7 +59,6 @@ from uber_core import (
     get_engaged_client,
     normalize_doc_class,
     recompute_effective_reconciliation_stats,
-    seed_workflow_readiness_from_ai,
     update_client_log_url,
     utc_now_iso,
 )
@@ -473,7 +472,7 @@ class MinerStateStore:
         recon_dict: dict,
         last_client_upload_at: Optional[str],
         ran_openai: bool = False,
-    ) -> Tuple[str, str]:
+    ) -> str:
         now_iso = utc_now_iso()
         openai_scan_ts = now_iso if ran_openai else None
         slots = recon_dict.get("checklist_results") or []
@@ -536,10 +535,7 @@ class MinerStateStore:
             effective = recompute_effective_reconciliation_stats(self.conn, qbo_id, tax_year)
             if effective is not None:
                 ai_tier, _ = effective
-            workflow_readiness = seed_workflow_readiness_from_ai(
-                self.conn, qbo_id, tax_year, ai_tier
-            )
-        return ai_tier, workflow_readiness
+        return ai_tier
 
     def set_client_log_url(
         self, qbo_id: str, tax_year: str, client_log_url: Optional[str]
@@ -3010,7 +3006,7 @@ def process_single_client(
     recon_dict["checklist_source"] = checklist["checklist_source"]
     recon_dict["entity_type"] = checklist["entity_type"]
 
-    ai_tier, workflow_readiness = store.upsert_reconciliation(
+    ai_tier = store.upsert_reconciliation(
         qbo_id=qbo_id,
         tax_year=tax_year,
         state_hash=state_hash,
@@ -3027,7 +3023,7 @@ def process_single_client(
     total_cnt = len(recon_dict["checklist_results"])
 
     print(
-        f"  Result: {matched_cnt}/{total_cnt} Matched | AI={ai_tier} | Readiness={workflow_readiness} | "
+        f"  Result: {matched_cnt}/{total_cnt} Matched | AI={ai_tier} | "
         f"Files: {files_new} new, {files_cached} cached, {files_skipped} skipped | "
         f"DI Pages: {total_new_di_pages} new, {total_cached_di_pages} cached | "
         f"Cost: ${total_cost:.4f} | Time: {elapsed:.1f}s"

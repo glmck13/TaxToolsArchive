@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BU Portal</title>
-  <link rel="stylesheet" href="/css/uber.css?v=3.0">
+  <link rel="stylesheet" href="/css/uber.css?v=3.3">
 </head>
 <body>
   <header class="topbar">
@@ -31,43 +31,16 @@
 
     <!-- VIEW 1: FIRM-WIDE TRIAGE DASHBOARD -->
     <section id="rosterView">
-      <div class="kpi-grid" id="kpiGrid">
-        <div class="kpi-card active" data-readiness="ALL">
-          <div class="kpi-label">Total Clients</div>
-          <div class="kpi-value" id="kpiTotal">—</div>
-        </div>
-        <div class="kpi-card" data-readiness="Incomplete">
-          <div class="kpi-label">Incomplete</div>
-          <div class="kpi-value" id="kpiIncomplete" style="color:#991b1b;">—</div>
-        </div>
-        <div class="kpi-card" data-readiness="Ready_For_Prep">
-          <div class="kpi-label">Ready for Prep</div>
-          <div class="kpi-value" id="kpiReadyForPrep" style="color:#166534;">—</div>
-        </div>
-        <div class="kpi-card" data-readiness="In_Progress">
-          <div class="kpi-label">In Progress</div>
-          <div class="kpi-value" id="kpiInProgress" style="color:#92400e;">—</div>
-        </div>
-        <div class="kpi-card" data-readiness="Done">
-          <div class="kpi-label">Done</div>
-          <div class="kpi-value" id="kpiDone" style="color:#1e40af;">—</div>
-        </div>
-        <div class="kpi-card" data-readiness="Filed_Archived">
-          <div class="kpi-label">Filed &amp; Archived</div>
-          <div class="kpi-value" id="kpiArchived" style="color:#3730a3;">—</div>
-        </div>
-      </div>
-
       <div class="card">
         <div class="toolbar">
           <div class="toolbar-left">
-            <input id="searchInput" type="text" placeholder="Filter by client name, QBO ID, or preparer..." size="30">
+            <input id="searchInput" type="text" placeholder="Filter by client name, QBO ID, or owner..." size="30">
             <select id="readinessFilter">
-              <option value="ALL">All Readiness Statuses</option>
-              <option value="Incomplete">Incomplete</option>
-              <option value="Ready_For_Prep">Ready for Prep</option>
-              <option value="In_Progress">In Progress</option>
-              <option value="Done">Done</option>
+              <option value="ALL">All Stages</option>
+              <option value="Intake">Intake</option>
+              <option value="Ready_For_Prep">Ready For Prep</option>
+              <option value="In_Prep">In Prep</option>
+              <option value="Review">Review</option>
               <option value="Filed_Archived">Filed &amp; Archived</option>
             </select>
             <label style="font-size:12px;color:#475569;">
@@ -94,21 +67,46 @@
           </div>
         </div>
 
+        <div id="rosterBulkBar" class="triage-bulk-bar hidden" role="region" aria-label="Bulk roster actions">
+          <div class="triage-bulk-summary">
+            <span id="rosterBulkSelectedCount">0 selected</span>
+            <button id="rosterBulkClearBtn" class="btn btn-xs" type="button">Clear</button>
+          </div>
+          <div class="triage-bulk-controls">
+            <label class="triage-control-group">
+              <span class="triage-control-label">Owner</span>
+              <input id="rosterBulkOwnerInput" class="triage-owner-input" type="text" maxlength="32" placeholder="Initials">
+            </label>
+            <label class="triage-control-group">
+              <span class="triage-control-label">Stage</span>
+              <select id="rosterBulkStageSelect" class="triage-select">
+                <option value="">— Keep Stage —</option>
+                <option value="Intake">Intake</option>
+                <option value="Ready_For_Prep">Ready For Prep</option>
+                <option value="In_Prep">In Prep</option>
+                <option value="Review">Review</option>
+              </select>
+            </label>
+            <button id="rosterBulkApplyBtn" class="btn btn-sm btn-primary" type="button">Apply</button>
+          </div>
+        </div>
+
         <div class="table-scroll">
           <table class="data-table" id="rosterTable">
             <thead>
               <tr>
+                <th class="roster-select-col"><input id="selectAllRosterCb" type="checkbox" title="Select visible clients"></th>
                 <th class="sortable col-fill" data-sort="client_name">Client Name <span class="sort-indicator"></span></th>
                 <th class="sortable col-hidden" data-sort="qbo_id">QBO # <span class="sort-indicator"></span></th>
-                <th class="sortable col-medium" data-sort="readiness">Readiness <span class="sort-indicator"></span></th>
+                <th class="sortable col-medium" data-sort="readiness">Stage <span class="sort-indicator"></span></th>
                 <th class="sortable col-narrow" data-sort="checklist">Checklist <span class="sort-indicator"></span></th>
                 <th class="sortable col-narrow" data-sort="extras">Extras <span class="sort-indicator"></span></th>
-                <th class="sortable col-medium" data-sort="preparer">Preparer <span class="sort-indicator"></span></th>
+                <th class="sortable col-medium" data-sort="preparer">Owner <span class="sort-indicator"></span></th>
                 <th class="sortable col-medium" data-sort="last_scanned">Last Upload / Scan <span class="sort-indicator"></span></th>
               </tr>
             </thead>
             <tbody id="rosterTableBody">
-              <tr><td colspan="7" class="muted">Loading client roster...</td></tr>
+              <tr><td colspan="8" class="muted">Loading client roster...</td></tr>
             </tbody>
           </table>
         </div>
@@ -125,41 +123,24 @@
             <span id="clientStatusBadge"></span>
           </div>
           <div class="meta-line" id="clientMeta"></div>
+          <div class="client-workflow-row no-print">
+            <label class="client-workflow-field">
+              <span>Owner</span>
+              <input id="assignedPreparerInput" type="text" maxlength="32" placeholder="Initials">
+            </label>
+            <label class="client-workflow-field">
+              <span>Stage</span>
+              <select id="clientStageSelect">
+                <option value="Intake">Intake</option>
+                <option value="Ready_For_Prep">Ready For Prep</option>
+                <option value="In_Prep">In Prep</option>
+                <option value="Review">Review</option>
+              </select>
+            </label>
+          </div>
         </div>
 
         <div class="client-actions-wrap no-print" id="clientActionButtons">
-          <label class="client-readiness-inline" for="clientReadinessSelect">
-            <span>Readiness</span>
-            <select id="clientReadinessSelect">
-              <option value="Incomplete">Incomplete</option>
-              <option value="Ready_For_Prep">Ready for Prep</option>
-              <option value="In_Progress">In Progress</option>
-              <option value="Done">Done</option>
-            </select>
-          </label>
-          <div class="assign-wrap">
-            <button id="assignToggleBtn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="assignPopover">
-              Owner &amp; Stage &#9662;
-            </button>
-            <div id="assignPopover" class="assign-popover hidden" role="dialog" aria-label="Workflow assignment">
-              <label class="assign-field">
-                <span>Assigned</span>
-                <input id="assignedPreparerInput" type="text" maxlength="32" placeholder="Initials">
-              </label>
-              <label class="assign-field">
-                <span>Stage</span>
-                <select id="clientStageSelect">
-                  <option value="Intake">Intake</option>
-                  <option value="Ready_For_Prep">Ready For Prep</option>
-                  <option value="In_Prep">In Prep</option>
-                  <option value="Review">Review</option>
-                </select>
-              </label>
-              <div class="assign-actions">
-                <button id="saveWorkflowBtn" class="btn btn-sm btn-primary" type="button">Save</button>
-              </div>
-            </div>
-          </div>
           <button id="buBinderCountBadge" class="btn btn-sm bu-binder-btn bu-binder-muted" type="button" disabled title="No included Backup Detail (BU) artifacts to preview">BU Binder: 0</button>
           <button id="requestRefreshBtn" class="btn btn-sm btn-primary" type="button">Request Re-Scan</button>
           <button id="archiveReturnBtn" class="btn btn-sm btn-archive" type="button">Mark Filed &amp; Archive</button>
@@ -173,7 +154,6 @@
       <div class="card" style="margin-bottom:18px;">
         <h3 style="margin-top:0;">Executive Reconciliation Summary</h3>
         <p id="clientExecSummary" style="margin-bottom:0;"></p>
-        <div id="clientFinancialRollup" class="rollup-strip hidden"></div>
       </div>
 
       <div class="card">
@@ -238,7 +218,6 @@
     </div>
 
     <div class="bu-workspace-body">
-      <!-- LEFT PANE: SOURCE & LIVE PREVIEW PDF VIEWER -->
       <div class="bu-viewer-pane">
         <div class="bu-viewer-toolbar">
           <div class="bucket-tabs">
@@ -252,7 +231,6 @@
         </div>
       </div>
 
-      <!-- RIGHT PANE: SIMPLIFIED RECIPE CONTROLS -->
       <div class="bu-controls-pane">
         <div class="bu-section">
           <div class="bu-section-title">Classification &amp; Binder Placement</div>
@@ -347,7 +325,6 @@
     </div>
 
     <div class="bu-workspace-body">
-      <!-- LEFT PANE: LIVE BINDER PDF PREVIEW -->
       <div class="bu-viewer-pane">
         <div class="bu-viewer-toolbar">
           <span style="font-size:12px;font-weight:600;color:#1e293b;">Compiled Binder Preview (<code>_TA_BU_Detail.pdf</code>)</span>
@@ -359,7 +336,6 @@
         </div>
       </div>
 
-      <!-- RIGHT PANE: TOC ORDERING & BINDER NOTE -->
       <div class="bu-controls-pane">
         <div class="bu-section">
           <div class="bu-section-title">TOC / Document Order</div>
@@ -388,6 +364,6 @@
   </section>
 
   <div id="toast" class="toast"></div>
-  <script src="/js/uber.js?v=3.0"></script>
+  <script src="/js/uber.js?v=3.3"></script>
 </body>
 </html>

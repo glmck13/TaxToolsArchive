@@ -14,11 +14,11 @@
     "Exclude",
   ];
 
-  const READINESS_STATUSES = [
-    "Incomplete",
+  const LIFECYCLE_STAGES = [
+    "Intake",
     "Ready_For_Prep",
-    "In_Progress",
-    "Done",
+    "In_Prep",
+    "Review",
   ];
 
   const DOC_CLASS_LABELS = {
@@ -32,6 +32,15 @@
     const desc = DOC_CLASS_LABELS[code.toUpperCase()];
     return desc && !code.toLowerCase().includes(desc.toLowerCase()) ? `${code}: ${desc}` : code;
   };
+
+  const STAGE_LABELS = {
+    Intake: "Intake",
+    Ready_For_Prep: "Ready For Prep",
+    In_Prep: "In Prep",
+    Review: "Review",
+    Filed_Archived: "Filed & Archived",
+  };
+  const formatStageLabel = (stage) => STAGE_LABELS[stage] || "Intake";
 
   function buildClientItemMetaMap(clientData) {
     const map = new Map();
@@ -77,6 +86,7 @@
     currentPage: 1,
     totalPages: 1,
     pageSize: "25",
+    selectedRosterIds: new Set(),
     activeClient: null,
     lastBuReturnTarget: null,
     wpSearchQuery: "",
@@ -222,15 +232,6 @@
     }
   }
 
-  function setAssignPopoverOpen(open) {
-    const btn = $("assignToggleBtn");
-    const popover = $("assignPopover");
-    if (!btn || !popover) return;
-    const isOpen = Boolean(open);
-    popover.classList.toggle("hidden", !isOpen);
-    btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-  }
-
   function closeAliasMenus() {
     document.querySelectorAll(".alias-menu.open").forEach((menu) => {
       menu.classList.remove("open");
@@ -311,33 +312,26 @@
     return data;
   }
 
-  function formatReadinessLabel(status) {
-    switch (status) {
-      case "Ready_For_Prep":
-        return "Ready for Prep";
-      case "In_Progress":
-        return "In Progress";
-      case "Done":
-        return "Done";
-      case "Filed_Archived":
-        return "Filed & Archived";
+  function formatAiTierLabel(tier, blockerCount = 0) {
+    switch (tier) {
+      case "Ready":
+        return "AI: Ready";
+      case "Prep_Startable":
+        return "AI: Startable";
+      case "Not_Scanned":
+        return "AI: Unscanned";
+      case "Blocked":
       default:
-        return "Incomplete";
+        return blockerCount > 0 ? `AI: Blocked (${blockerCount})` : "AI: Blocked";
     }
   }
 
-  function renderReadinessStatusBadge(status, aiTier = "", blockerCount = 0) {
+  function renderAiReadinessBadge(tier, blockerCount = 0) {
     let cls = "badge-blocked";
-    if (status === "Ready_For_Prep") cls = "badge-ready";
-    else if (status === "In_Progress") cls = "badge-progress";
-    else if (status === "Done") cls = "badge-done";
-    else if (status === "Filed_Archived") cls = "badge-archived";
-
-    let label = formatReadinessLabel(status);
-    if (status === "Incomplete" && aiTier === "Blocked" && blockerCount > 0) {
-      label = `Incomplete (${blockerCount})`;
-    }
-    return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
+    if (tier === "Ready") cls = "badge-ready";
+    else if (tier === "Prep_Startable") cls = "badge-startable";
+    else if (tier === "Not_Scanned") cls = "badge-muted";
+    return `<span class="badge ${cls}">${escapeHtml(formatAiTierLabel(tier, blockerCount))}</span>`;
   }
 
   function renderAiClassificationBadge(disp) {
@@ -389,24 +383,19 @@
   // ===========================================================================
   // ROSTER SORTING & PAGINATION HELPERS
   // ===========================================================================
-  const READINESS_RANK = {
-    Incomplete: 1,
+  const STAGE_RANK = {
+    Intake: 1,
     Ready_For_Prep: 2,
-    In_Progress: 3,
-    Done: 4,
+    In_Prep: 3,
+    Review: 4,
     Filed_Archived: 5,
   };
 
-  function hasReadinessOverride(obj) {
-    return Boolean(obj?.readiness_override_by || obj?.readiness_override_at);
-  }
-
-  function resolveRosterReadiness(row) {
+  function resolveRosterStage(row) {
     if (row.lifecycle_stage === "Filed_Archived") return "Filed_Archived";
-    const status = row.readiness_status;
-    if (READINESS_STATUSES.includes(status)) return status;
-    if (row.readiness_tier === "Ready") return "Ready_For_Prep";
-    return "Incomplete";
+    const stage = row.lifecycle_stage;
+    if (LIFECYCLE_STAGES.includes(stage)) return stage;
+    return "Intake";
   }
 
   function getSortValue(row, col) {
@@ -418,8 +407,8 @@
         return Number.isNaN(n) ? String(row.qbo_id || "") : n;
       }
       case "readiness": {
-        const status = resolveRosterReadiness(row);
-        const rank = READINESS_RANK[status] ?? 99;
+        const stage = resolveRosterStage(row);
+        const rank = STAGE_RANK[stage] ?? 99;
         const blockers = row.readiness_tier === "Blocked" ? -(row.blocker_count || 0) : 0;
         return rank * 1000 + blockers;
       }
@@ -479,10 +468,111 @@
   // ===========================================================================
   // VIEW 1: FIRM-WIDE TRIAGE ROSTER
   // ===========================================================================
+  function syncRosterBulkBarUi() {
+    const bar = $("rosterBulkBar");
+    const countEl = $("rosterBulkSelectedCount");
+    const selectAllCb = $("selectAllRosterCb");
+    if (!bar || !countEl) return;
+
+    const count = state.selectedRosterIds.size;
+    countEl.textContent = `${count} selected`;
+    bar.classList.toggle("hidden", count === 0);
+
+    const selectableCbs = Array.from(
+      document.querySelectorAll("#rosterTableBody .roster-select-cb:not(:disabled)")
+    );
+    if (selectAllCb) {
+      selectAllCb.disabled = selectableCbs.length === 0;
+      selectAllCb.checked =
+        selectableCbs.length > 0 && selectableCbs.every((cb) => cb.checked);
+    }
+  }
+
+  function clearRosterSelection() {
+    state.selectedRosterIds.clear();
+    document.querySelectorAll("#rosterTableBody .roster-select-cb").forEach((cb) => {
+      cb.checked = false;
+      cb.closest("tr")?.classList.remove("roster-row-selected");
+    });
+    syncRosterBulkBarUi();
+  }
+
+  async function applyBulkRosterUpdate() {
+    const actor = requireActor();
+    if (!actor || state.selectedRosterIds.size === 0) return;
+
+    const ownerInput = $("rosterBulkOwnerInput");
+    const stageSel = $("rosterBulkStageSelect") || $("rosterBulkReadinessSelect");
+    const applyBtn = $("rosterBulkApplyBtn");
+
+    const ownerRaw = (ownerInput?.value || "").trim();
+    const stageRaw = (stageSel?.value || "").trim();
+
+    const workflowUpdate = {};
+    if (ownerRaw) workflowUpdate.assigned_preparer = ownerRaw;
+    if (LIFECYCLE_STAGES.includes(stageRaw)) workflowUpdate.lifecycle_stage = stageRaw;
+
+    if (Object.keys(workflowUpdate).length === 0) {
+      showToast("Choose a Stage or Owner initials first.");
+      return;
+    }
+
+    const ids = Array.from(state.selectedRosterIds);
+    const byId = new Map(
+      (state.rosterData?.clients || []).map((c) => [String(c.qbo_id), c])
+    );
+
+    if (applyBtn) applyBtn.disabled = true;
+    let succeeded = 0;
+    let skippedArchived = 0;
+    const failed = [];
+
+    const queue = [...ids];
+    const workerCount = Math.min(4, queue.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (queue.length > 0) {
+        const qboId = queue.shift();
+        const row = byId.get(String(qboId));
+        if (row?.lifecycle_stage === "Filed_Archived") {
+          skippedArchived += 1;
+          continue;
+        }
+        try {
+          await apiPost("uber_api_annotate.cgi", {
+            qbo_id: qboId,
+            tax_year: state.taxYear,
+            actor,
+            workflow_update: workflowUpdate,
+          });
+          succeeded += 1;
+        } catch (err) {
+          failed.push(`#${qboId}: ${err.message}`);
+        }
+      }
+    });
+
+    try {
+      await Promise.all(workers);
+      state.selectedRosterIds.clear();
+      if (ownerInput) ownerInput.value = "";
+      if (stageSel) stageSel.value = "";
+
+      const notes = [`Updated ${succeeded}`];
+      if (skippedArchived > 0) notes.push(`${skippedArchived} archived skipped`);
+      if (failed.length > 0) notes.push(`${failed.length} failed`);
+      showToast(notes.join(" · "));
+      await loadRoster(false);
+    } finally {
+      if (applyBtn) applyBtn.disabled = false;
+    }
+  }
+
   async function loadRoster(resetPage = true) {
     showGlobalError("");
+    state.selectedRosterIds.clear();
+    syncRosterBulkBarUi();
     $("rosterTableBody").innerHTML =
-      '<tr><td colspan="7" class="muted">Loading client roster...</td></tr>';
+      '<tr><td colspan="8" class="muted">Loading client roster...</td></tr>';
 
     try {
       const data = await apiGet("uber_api_roster.cgi", { tax_year: state.taxYear });
@@ -494,38 +584,31 @@
     } catch (err) {
       showGlobalError(`Failed to load triage roster: ${err.message}`);
       $("rosterTableBody").innerHTML =
-        '<tr><td colspan="7" class="muted">Error loading roster.</td></tr>';
+        '<tr><td colspan="8" class="muted">Error loading roster.</td></tr>';
     }
   }
 
-  function renderRosterReadinessCell(row, status) {
-    if (status === "Filed_Archived") {
-      return renderReadinessStatusBadge(status, row.readiness_tier, row.blocker_count);
+  function renderRosterStageCell(row, stage) {
+    if (stage === "Filed_Archived") {
+      return '<span class="badge badge-archived">Filed &amp; Archived</span>';
     }
-    const isOverride = hasReadinessOverride(row);
-    const selectedVal = isOverride && READINESS_STATUSES.includes(row.readiness_status)
-      ? row.readiness_status
-      : "";
-    const autoLabel = `Auto (AI: ${formatReadinessLabel(status)})`;
-    const opts = [
-      `<option value="" ${selectedVal === "" ? "selected" : ""}>${escapeHtml(autoLabel)}</option>`,
-      ...READINESS_STATUSES.map(
-        (opt) =>
-          `<option value="${escapeHtml(opt)}" ${
-            selectedVal === opt ? "selected" : ""
-          }>${escapeHtml(formatReadinessLabel(opt))}</option>`
-      ),
-    ].join("");
-    return `<select class="cell-select roster-readiness-select" data-qbo-id="${escapeHtml(
+    const selectedVal = LIFECYCLE_STAGES.includes(stage) ? stage : "Intake";
+    const opts = LIFECYCLE_STAGES.map(
+      (opt) =>
+        `<option value="${escapeHtml(opt)}" ${
+          selectedVal === opt ? "selected" : ""
+        }>${escapeHtml(formatStageLabel(opt))}</option>`
+    ).join("");
+    return `<select class="cell-select roster-stage-select" data-qbo-id="${escapeHtml(
       row.qbo_id
-    )}" data-orig-status="${escapeHtml(selectedVal)}" aria-label="Readiness status">${opts}</select>`;
+    )}" data-orig-stage="${escapeHtml(selectedVal)}" aria-label="Workflow stage">${opts}</select>`;
   }
 
-  async function saveRosterReadiness(selectEl) {
+  async function saveRosterStage(selectEl) {
     const actor = requireActor();
-    const orig = selectEl.dataset.origStatus || "";
-    const nextStatus = selectEl.value;
-    if (nextStatus === orig) return;
+    const orig = selectEl.dataset.origStage || "Intake";
+    const nextStage = selectEl.value;
+    if (nextStage === orig) return;
 
     if (!actor) {
       selectEl.value = orig;
@@ -535,29 +618,19 @@
     const qboId = selectEl.dataset.qboId;
     selectEl.disabled = true;
     try {
-      const payloadStatus = nextStatus ? nextStatus : null;
-      const res = await apiPost("uber_api_annotate.cgi", {
+      await apiPost("uber_api_annotate.cgi", {
         qbo_id: qboId,
         tax_year: state.taxYear,
         actor,
-        workflow_update: { readiness_status: payloadStatus },
+        workflow_update: { lifecycle_stage: nextStage },
       });
       const row = (state.rosterData?.clients || []).find(
         (c) => String(c.qbo_id) === String(qboId)
       );
       if (row) {
-        if (payloadStatus) {
-          row.readiness_status = payloadStatus;
-          row.readiness_override_by = res.updated_by || actor;
-          row.readiness_override_at = res.updated_at || new Date().toISOString();
-          showToast(`Set Readiness to ${formatReadinessLabel(payloadStatus)}.`);
-        } else {
-          row.readiness_status = null;
-          row.readiness_override_by = null;
-          row.readiness_override_at = null;
-          showToast("Cleared readiness override (Auto AI).");
-        }
+        row.lifecycle_stage = nextStage;
       }
+      showToast(`Set Stage to ${formatStageLabel(nextStage)}.`);
       renderRoster();
     } catch (err) {
       selectEl.value = orig;
@@ -572,33 +645,13 @@
     if (!data) return;
 
     const clients = data.clients || [];
-    const counts = {
-      total: clients.length,
-      Incomplete: 0,
-      Ready_For_Prep: 0,
-      In_Progress: 0,
-      Done: 0,
-      Filed_Archived: 0,
-    };
-    for (const row of clients) {
-      const st = resolveRosterReadiness(row);
-      if (counts[st] !== undefined) counts[st] += 1;
-    }
-
-    const c = data.summary_counts || {};
-    $("kpiTotal").textContent = c.total_clients ?? counts.total;
-    $("kpiIncomplete").textContent = c.incomplete ?? counts.Incomplete;
-    $("kpiReadyForPrep").textContent = c.ready_for_prep ?? counts.Ready_For_Prep;
-    $("kpiInProgress").textContent = c.in_progress ?? counts.In_Progress;
-    $("kpiDone").textContent = c.done ?? counts.Done;
-    $("kpiArchived").textContent = c.filed_archived ?? counts.Filed_Archived;
     $("rosterTimestamp").textContent = `Updated ${formatShortDate(data.generated_at)}`;
 
     updateSortHeaders();
 
     const q = state.searchQuery.toLowerCase();
     const filtered = clients.filter((row) => {
-      const st = resolveRosterReadiness(row);
+      const st = resolveRosterStage(row);
       if (state.readinessFilter !== "ALL" && st !== state.readinessFilter) {
         return false;
       }
@@ -639,32 +692,32 @@
 
     if (pageRows.length === 0) {
       $("rosterTableBody").innerHTML =
-        '<tr><td colspan="7" class="muted">No clients match the active filters.</td></tr>';
+        '<tr><td colspan="8" class="muted">No clients match the active filters.</td></tr>';
+      syncRosterBulkBarUi();
       return;
     }
 
     const rosterRowClassMap = {
-      Incomplete: "roster-row-incomplete",
-      Ready_For_Prep: "roster-row-ready",
-      In_Progress: "roster-row-progress",
-      Done: "roster-row-done",
-      Filed_Archived: "roster-row-archived",
+      Intake: "roster-row-intake",
+      Ready_For_Prep: "roster-row-ready_for_prep",
+      In_Prep: "roster-row-in_prep",
+      Review: "roster-row-review",
+      Filed_Archived: "roster-row-filed_archived",
     };
 
     $("rosterTableBody").innerHTML = pageRows
       .map((row) => {
-        const status = resolveRosterReadiness(row);
-        const rowStateClass = rosterRowClassMap[status] || "";
-        const readinessControl = renderRosterReadinessCell(row, status);
-        const isOverride = hasReadinessOverride(row);
+        const stage = resolveRosterStage(row);
+        const isArchived = stage === "Filed_Archived";
+        const qboKey = String(row.qbo_id);
+        const isSelected = !isArchived && state.selectedRosterIds.has(qboKey);
+        const rowClasses = ["clickable-row"];
+        if (rosterRowClassMap[stage]) rowClasses.push(rosterRowClassMap[stage]);
+        if (isSelected) rowClasses.push("roster-row-selected");
+
+        const stageControl = renderRosterStageCell(row, stage);
 
         const flags = [];
-        if (isOverride) {
-          const ovrTitle = row.readiness_override_by
-            ? `Manual readiness override by ${row.readiness_override_by}`
-            : "Manual readiness override";
-          flags.push(`<span class="flag-pill" title="${escapeHtml(ovrTitle)}">OVR</span>`);
-        }
         if (row.refresh_pending) flags.push('<span class="badge badge-pending">Pending Update</span>');
         else if (row.pa_event_pending) flags.push('<span class="badge badge-muted">SP Queued</span>');
 
@@ -675,11 +728,18 @@
               (row.partial_count ? ` (${row.partial_count} partial)` : "");
 
         return `
-          <tr class="clickable-row${rowStateClass ? ` ${rowStateClass}` : ""}" data-qbo-id="${escapeHtml(row.qbo_id)}">
+          <tr class="${rowClasses.join(" ")}" data-qbo-id="${escapeHtml(row.qbo_id)}">
+            <td class="roster-select-col">
+              <input type="checkbox" class="roster-select-cb" data-qbo-id="${escapeHtml(
+                row.qbo_id
+              )}" ${isSelected ? "checked" : ""} ${isArchived ? "disabled" : ""} aria-label="Select ${escapeHtml(
+          row.client_name
+        )}">
+            </td>
             <td><strong>${escapeHtml(row.client_name)}</strong></td>
             <td class="col-hidden">${escapeHtml(row.qbo_id)}</td>
             <td>
-              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${readinessControl}${flags.join("")}</div>
+              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${stageControl}${flags.join("")}</div>
             </td>
             <td>${checklistCol}</td>
             <td>${row.extra_uploads_count || 0}</td>
@@ -689,6 +749,8 @@
         `;
       })
       .join("");
+
+    syncRosterBulkBarUi();
   }
 
   // ===========================================================================
@@ -725,7 +787,6 @@
 
   async function openClientView(qboId, pushHash = true) {
     showGlobalError("");
-    setAssignPopoverOpen(false);
     closeAliasMenus();
     closeTaxonomyMenus();
     $("buView").classList.add("hidden");
@@ -761,7 +822,6 @@
   }
 
   function closeClientView() {
-    setAssignPopoverOpen(false);
     closeAliasMenus();
     closeTaxonomyMenus();
     state.activeClient = null;
@@ -786,43 +846,6 @@
     window.open(url, "_blank");
   }
 
-  function renderFinancialRollup(rollup) {
-    const el = $("clientFinancialRollup");
-    if (!el) return;
-    const rawSummary =
-      rollup && typeof rollup === "object" && typeof rollup.formatted_summary === "string"
-        ? rollup.formatted_summary
-        : "";
-    const summary = rawSummary.trim();
-    if (!summary) {
-      el.classList.add("hidden");
-      el.innerHTML = "";
-      return;
-    }
-    el.innerHTML = `<span class="rollup-chip"><strong>${escapeHtml(summary)}</strong></span>`;
-    el.classList.remove("hidden");
-  }
-
-  function syncClientReadinessSelect(wf, effectiveReadiness) {
-    const sel = $("clientReadinessSelect");
-    if (!sel) return;
-    const autoLabel = `Auto (AI: ${formatReadinessLabel(effectiveReadiness)})`;
-    let autoOpt = sel.querySelector('option[value=""]');
-    if (!autoOpt) {
-      autoOpt = document.createElement("option");
-      autoOpt.value = "";
-      sel.insertBefore(autoOpt, sel.firstChild);
-    }
-    autoOpt.textContent = autoLabel;
-
-    const isOverride = hasReadinessOverride(wf);
-    if (isOverride && READINESS_STATUSES.includes(wf.readiness_status)) {
-      sel.value = wf.readiness_status;
-    } else {
-      sel.value = "";
-    }
-  }
-
   function renderClientView() {
     const c = state.activeClient;
     if (!c) return;
@@ -831,11 +854,6 @@
     const isArchived = wf.lifecycle_stage === "Filed_Archived";
     const buCount = Number(wf.bu_included_count || 0);
     const clientLogUrl = normalizeHttpUrl(wf.client_log_url);
-    const effectiveReadiness = resolveRosterReadiness({
-      lifecycle_stage: wf.lifecycle_stage,
-      readiness_status: wf.readiness_status,
-      readiness_tier: wf.readiness_tier,
-    });
 
     const titleEl = $("clientTitle");
     titleEl.textContent = `${c.client_name} (QBO #${c.qbo_id})`;
@@ -847,11 +865,7 @@
 
     const statusBadgeEl = $("clientStatusBadge");
     if (statusBadgeEl) {
-      statusBadgeEl.innerHTML = renderReadinessStatusBadge(
-        effectiveReadiness,
-        wf.readiness_tier,
-        wf.blocker_count
-      );
+      statusBadgeEl.innerHTML = renderAiReadinessBadge(wf.readiness_tier, wf.blocker_count);
     }
 
     const scanTooltip = [
@@ -864,18 +878,7 @@
       `<span title="${escapeHtml(scanTooltip)}">Scanned ${escapeHtml(
         formatShortDate(wf.last_scanned_at)
       )}</span>`,
-      `<span>Stage: ${escapeHtml(wf.lifecycle_stage || "Intake")}</span>`,
     ];
-    if (wf.readiness_tier) {
-      metaParts.push(`<span>AI Seed: ${escapeHtml(wf.readiness_tier)}</span>`);
-    }
-    if (wf.readiness_override_by) {
-      metaParts.push(
-        `<span>Override: ${escapeHtml(wf.readiness_override_by)} (${escapeHtml(
-          formatShortDate(wf.readiness_override_at)
-        )})</span>`
-      );
-    }
     if (clientLogUrl) {
       metaParts.push(
         `<a class="doc-link" href="${escapeHtml(
@@ -904,7 +907,6 @@
 
     const archBanner = $("clientArchivedBanner");
     if (isArchived) {
-      setAssignPopoverOpen(false);
       closeAliasMenus();
       closeTaxonomyMenus();
       const spLink = wf.archived_sp_url
@@ -929,12 +931,31 @@
       `;
       archBanner.classList.remove("hidden");
       $("clientActionButtons").classList.add("hidden");
+      document.querySelector(".client-workflow-row")?.classList.add("hidden");
     } else {
       archBanner.classList.add("hidden");
       $("clientActionButtons").classList.remove("hidden");
-      syncClientReadinessSelect(wf, effectiveReadiness);
-      $("clientStageSelect").value = wf.lifecycle_stage || "Intake";
-      $("assignedPreparerInput").value = wf.assigned_preparer || "";
+      document.querySelector(".client-workflow-row")?.classList.remove("hidden");
+
+      const ownerEl = $("assignedPreparerInput");
+      if (ownerEl) {
+        const ownerVal = wf.assigned_preparer || "";
+        ownerEl.value = ownerVal;
+        ownerEl.dataset.origOwner = ownerVal;
+      }
+
+      const stageEl = $("clientStageSelect");
+      if (stageEl) {
+        const stageVal = wf.lifecycle_stage || "Intake";
+        if (!Array.from(stageEl.options).some((o) => o.value === stageVal)) {
+          const extraOpt = document.createElement("option");
+          extraOpt.value = stageVal;
+          extraOpt.textContent = formatStageLabel(stageVal);
+          stageEl.appendChild(extraOpt);
+        }
+        stageEl.value = stageVal;
+        stageEl.dataset.origStage = stageVal;
+      }
     }
 
     const pendBanner = $("clientPendingBanner");
@@ -962,7 +983,6 @@
     }
 
     $("clientExecSummary").textContent = c.executive_summary || "";
-    renderFinancialRollup(c.financial_rollup);
 
     renderWorkpaperTable();
   }
@@ -1377,14 +1397,7 @@
           row.taClassification === opt ? "selected" : ""
         }>${escapeHtml(opt)}</option>`
     ).join("");
-    const dispSelectClassMap = {
-      Include: "ta-disp-include",
-      Review: "ta-disp-review",
-      Exclude: "ta-disp-exclude",
-    };
-    const dispKey = row.taClassification || "Review";
-    const selectMod = dispSelectClassMap[dispKey] || "";
-    return `<select class="cell-select ta-disposition-select ${selectMod}" data-item-key="${escapeHtml(
+    return `<select class="cell-select ta-disposition-select" data-item-key="${escapeHtml(
       row.itemKey
     )}">${opts}</select>`;
   }
@@ -1815,7 +1828,6 @@
   }
 
   async function openBuTabPage(qboId, taxYear, itemKey, relPath) {
-    setAssignPopoverOpen(false);
     closeAliasMenus();
     closeTaxonomyMenus();
     $("mainContainer").classList.add("hidden");
@@ -2175,7 +2187,7 @@
           preferredNameByPair.set(`${row.itemKey}|||${row.relPath}`, best);
         }
       }
-      
+
       const orderedPayload = (ed.orderedItems || []).map((item) => {
         const best = preferredNameByPair.get(`${item.item_key}|||${item.rel_path}`) || "";
         return {
@@ -2222,7 +2234,6 @@
   }
 
   async function openBinderTabPage(qboId, taxYear) {
-    setAssignPopoverOpen(false);
     closeAliasMenus();
     closeTaxonomyMenus();
     $("mainContainer").classList.add("hidden");
@@ -2610,55 +2621,73 @@
     }
   }
 
-  async function saveClientReadiness() {
+  async function saveClientOwner(reloadAfter = true) {
+    const inputEl = $("assignedPreparerInput");
+    if (!inputEl || !state.activeClient) return false;
+    const orig = (inputEl.dataset.origOwner || "").trim();
+    const nextOwner = (inputEl.value || "").trim();
+    if (nextOwner === orig) return false;
+
     const actor = requireActor();
-    const sel = $("clientReadinessSelect");
-    if (!actor || !state.activeClient || !sel) return;
+    if (!actor) {
+      inputEl.value = orig;
+      return false;
+    }
 
-    const rawReadiness = (sel.value || "").trim();
-    const readinessStatus = rawReadiness || null;
-
-    sel.disabled = true;
+    inputEl.disabled = true;
     try {
       await apiPost("uber_api_annotate.cgi", {
         qbo_id: state.activeClient.qbo_id,
         tax_year: state.activeClient.tax_year,
         actor,
-        workflow_update: { readiness_status: readinessStatus },
+        workflow_update: { assigned_preparer: nextOwner },
       });
-      showToast(
-        readinessStatus
-          ? `Set Readiness to ${formatReadinessLabel(readinessStatus)}.`
-          : "Cleared readiness override (Auto AI)."
-      );
-      await openClientView(state.activeClient.qbo_id, false);
+      showToast(nextOwner ? `Assigned Owner to ${nextOwner}.` : "Cleared Owner.");
+      if (reloadAfter) {
+        await openClientView(state.activeClient.qbo_id, false);
+      }
+      return true;
     } catch (err) {
+      inputEl.value = orig;
       showToast(`Error: ${err.message}`);
-      await openClientView(state.activeClient.qbo_id, false);
+      return false;
     } finally {
-      sel.disabled = false;
+      inputEl.disabled = false;
     }
   }
 
-  async function saveWorkflowAssignment() {
-    const actor = requireActor();
-    if (!actor || !state.activeClient) return;
+  async function saveClientStage(reloadAfter = true) {
+    const selectEl = $("clientStageSelect");
+    if (!selectEl || !state.activeClient) return false;
+    const orig = (selectEl.dataset.origStage || "").trim();
+    const nextStage = (selectEl.value || "").trim();
+    if (!nextStage || nextStage === orig) return false;
 
+    const actor = requireActor();
+    if (!actor) {
+      selectEl.value = orig;
+      return false;
+    }
+
+    selectEl.disabled = true;
     try {
       await apiPost("uber_api_annotate.cgi", {
         qbo_id: state.activeClient.qbo_id,
         tax_year: state.activeClient.tax_year,
         actor,
-        workflow_update: {
-          lifecycle_stage: $("clientStageSelect").value,
-          assigned_preparer: ($("assignedPreparerInput").value || "").trim(),
-        },
+        workflow_update: { lifecycle_stage: nextStage },
       });
-      setAssignPopoverOpen(false);
-      showToast("Updated stage & preparer assignment.");
-      await openClientView(state.activeClient.qbo_id, false);
+      showToast(`Set Stage to ${formatStageLabel(nextStage)}.`);
+      if (reloadAfter) {
+        await openClientView(state.activeClient.qbo_id, false);
+      }
+      return true;
     } catch (err) {
+      selectEl.value = orig;
       showToast(`Error: ${err.message}`);
+      return false;
+    } finally {
+      selectEl.disabled = false;
     }
   }
 
@@ -2730,19 +2759,6 @@
       }
     });
 
-    // KPI readiness filter cards
-    $("kpiGrid").addEventListener("click", (e) => {
-      const card = e.target.closest(".kpi-card");
-      if (!card) return;
-      document.querySelectorAll(".kpi-card").forEach((c) => c.classList.remove("active"));
-      card.classList.add("active");
-      const nextReadiness = card.dataset.readiness || "ALL";
-      state.readinessFilter = nextReadiness;
-      $("readinessFilter").value = nextReadiness;
-      state.currentPage = 1;
-      renderRoster();
-    });
-
     $("searchInput").addEventListener("input", (e) => {
       state.searchQuery = e.target.value || "";
       state.currentPage = 1;
@@ -2750,11 +2766,7 @@
     });
 
     $("readinessFilter").addEventListener("change", (e) => {
-      const nextReadiness = e.target.value || "ALL";
-      state.readinessFilter = nextReadiness;
-      document.querySelectorAll(".kpi-card").forEach((c) => {
-        c.classList.toggle("active", (c.dataset.readiness || "ALL") === nextReadiness);
-      });
+      state.readinessFilter = e.target.value || "ALL";
       state.currentPage = 1;
       renderRoster();
     });
@@ -2803,34 +2815,73 @@
 
     $("reloadRosterBtn").addEventListener("click", () => loadRoster(true));
 
-    // Inline roster Readiness changes & row navigation
+    // Roster bulk selection & stage/owner actions
+    $("selectAllRosterCb")?.addEventListener("change", (e) => {
+      const checked = e.target.checked;
+      document
+        .querySelectorAll("#rosterTableBody .roster-select-cb:not(:disabled)")
+        .forEach((cb) => {
+          cb.checked = checked;
+          const qboId = String(cb.dataset.qboId || "");
+          if (qboId) {
+            if (checked) state.selectedRosterIds.add(qboId);
+            else state.selectedRosterIds.delete(qboId);
+          }
+          cb.closest("tr")?.classList.toggle("roster-row-selected", checked);
+        });
+      syncRosterBulkBarUi();
+    });
+
+    $("rosterBulkClearBtn")?.addEventListener("click", clearRosterSelection);
+    $("rosterBulkAssignMeBtn")?.addEventListener("click", () => {
+      const actor = requireActor();
+      if (!actor) return;
+      const ownerInput = $("rosterBulkOwnerInput");
+      if (ownerInput) {
+        ownerInput.value = actor;
+        ownerInput.focus();
+      }
+    });
+    $("rosterBulkApplyBtn")?.addEventListener("click", applyBulkRosterUpdate);
+
+    // Inline roster checkbox, Stage changes & row navigation
     $("rosterTableBody").addEventListener("change", (e) => {
-      const sel = e.target.closest(".roster-readiness-select");
-      if (!sel) return;
-      saveRosterReadiness(sel);
+      const cb = e.target.closest(".roster-select-cb");
+      if (cb) {
+        const qboId = String(cb.dataset.qboId || "");
+        if (qboId) {
+          if (cb.checked) state.selectedRosterIds.add(qboId);
+          else state.selectedRosterIds.delete(qboId);
+        }
+        cb.closest("tr")?.classList.toggle("roster-row-selected", cb.checked);
+        syncRosterBulkBarUi();
+        return;
+      }
+
+      const sel = e.target.closest(".roster-stage-select");
+      if (sel) {
+        saveRosterStage(sel);
+      }
     });
 
     $("rosterTableBody").addEventListener("click", (e) => {
-      if (e.target.closest(".roster-readiness-select")) return;
+      if (e.target.closest(".roster-select-cb, .roster-stage-select")) return;
       const tr = e.target.closest("tr[data-qbo-id]");
       if (!tr) return;
       openClientView(tr.dataset.qboId, true);
     });
 
     $("backToRosterBtn").addEventListener("click", closeClientView);
-    $("clientReadinessSelect").addEventListener("change", saveClientReadiness);
-    $("assignToggleBtn").addEventListener("click", (e) => {
-      e.stopPropagation();
-      closeAliasMenus();
-      closeTaxonomyMenus();
-      const popover = $("assignPopover");
-      const isCurrentlyOpen = popover && !popover.classList.contains("hidden");
-      setAssignPopoverOpen(!isCurrentlyOpen);
-    });
-    document.addEventListener("click", (e) => {
-      if (!e.target.closest(".assign-wrap")) {
-        setAssignPopoverOpen(false);
+    $("assignedPreparerInput")?.addEventListener("change", () => saveClientOwner(true));
+    $("assignedPreparerInput")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.target.blur();
       }
+    });
+    $("clientStageSelect")?.addEventListener("change", () => saveClientStage(true));
+
+    document.addEventListener("click", (e) => {
       if (!e.target.closest(".alias-menu-wrap")) {
         closeAliasMenus();
       }
@@ -2840,7 +2891,6 @@
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        setAssignPopoverOpen(false);
         closeAliasMenus();
         closeTaxonomyMenus();
         if ($("clientLogModal") && !$("clientLogModal").classList.contains("hidden")) {
@@ -2860,7 +2910,6 @@
     );
     window.addEventListener("resize", closeTaxonomyMenus);
 
-    $("saveWorkflowBtn").addEventListener("click", saveWorkflowAssignment);
     $("requestRefreshBtn").addEventListener("click", requestClientRefresh);
     $("buBinderCountBadge").addEventListener("click", openBuBinderEditorTab);
     $("archiveReturnBtn").addEventListener("click", archiveClientReturn);

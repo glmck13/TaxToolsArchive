@@ -4,9 +4,9 @@ Preparer Annotations, Workflow & Virtual File Alias Update Endpoint.
 Method:   POST
 
 Handles:
-  1. `workflow_update`: updating `lifecycle_stage` (Intake, Ready_For_Prep, In_Prep, Review),
-     `assigned_preparer`, and/or `readiness_status` (note: transitioning to `Filed_Archived`
-     must go through `uber_api_archive.py` so the historical SharePoint HTML snapshot is generated).
+  1. `workflow_update`: updating `lifecycle_stage` (Intake, Ready_For_Prep, In_Prep, Review)
+     and/or `assigned_preparer` (note: transitioning to `Filed_Archived` must go through
+     `uber_api_archive.py` so the historical SharePoint HTML snapshot is generated).
   2. `item_update`: upserting `ta_disposition`, `ta_note`, `doc_class`, `bu_included`, and
      optional `manual_checklist_num` in `preparer_annotations` keyed by `slot:<index>` or
      `extra:<rel_path>[#p<page>]`, recomputing materialized `client_reconciliations`
@@ -25,9 +25,7 @@ from typing import Any, Dict, Optional
 from uber_core import (
     VALID_ALIAS_MODES,
     VALID_LIFECYCLE_STAGES,
-    VALID_READINESS_STATUSES,
     VALID_TA_DISPOSITIONS,
-    ai_tier_to_seed_status,
     connect_db,
     get_default_tax_year,
     get_engaged_client,
@@ -196,53 +194,6 @@ def main() -> None:
                         """,
                         (clean_prep, now_iso, qbo_id, tax_year),
                     )
-
-                if "readiness_status" in wf_update:
-                    raw_status = wf_update["readiness_status"]
-                    if raw_status is None or str(raw_status).strip() == "":
-                        recon_row = conn.execute(
-                            """
-                            SELECT readiness_tier
-                            FROM client_reconciliations
-                            WHERE qbo_id = ? AND tax_year = ?
-                            """,
-                            (qbo_id, tax_year),
-                        ).fetchone()
-                        fallback_status = (
-                            ai_tier_to_seed_status(recon_row["readiness_tier"])
-                            if recon_row
-                            else "Incomplete"
-                        )
-                        conn.execute(
-                            """
-                            UPDATE client_workflow
-                            SET readiness_status = ?,
-                                readiness_override_by = NULL,
-                                readiness_override_at = NULL,
-                                updated_at = ?
-                            WHERE qbo_id = ? AND tax_year = ?
-                            """,
-                            (fallback_status, now_iso, qbo_id, tax_year),
-                        )
-                    else:
-                        new_status = str(raw_status).strip()
-                        if new_status not in VALID_READINESS_STATUSES:
-                            send_error(
-                                f"Invalid readiness_status '{new_status}'.",
-                                status_code=400,
-                            )
-                            return
-                        conn.execute(
-                            """
-                            UPDATE client_workflow
-                            SET readiness_status = ?,
-                                readiness_override_by = ?,
-                                readiness_override_at = ?,
-                                updated_at = ?
-                            WHERE qbo_id = ? AND tax_year = ?
-                            """,
-                            (new_status, actor, now_iso, now_iso, qbo_id, tax_year),
-                        )
 
             if isinstance(item_update, dict):
                 item_key = str(item_update.get("item_key") or "").strip()

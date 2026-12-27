@@ -11,7 +11,7 @@ Provides:
   - Canonical A-K doc_class taxonomy, preferred-filename resolver, & deterministic binder ordering helpers
   - Fail-fast QBO -> SharePoint folder mapping loader
   - Microsoft Graph batch resolver for immutable SharePoint listItemUniqueId URLs
-  - Advisory AI readiness evaluator + human-owned readiness seeding/overrides
+  - Advisory AI readiness evaluator + human-owned lifecycle_stage workflow
   - Standardized CGI JSON & HTTP response helpers
 """
 
@@ -35,13 +35,6 @@ VALID_LIFECYCLE_STAGES = {
     "In_Prep",
     "Review",
     "Filed_Archived",
-}
-
-VALID_READINESS_STATUSES = {
-    "Incomplete",
-    "Ready_For_Prep",
-    "In_Progress",
-    "Done",
 }
 
 VALID_READINESS_TIERS = {
@@ -524,16 +517,8 @@ class GraphSharePointResolver:
 
 
 # =============================================================================
-# ADVISORY AI READINESS EVALUATOR & HUMAN OVERRIDE MERGE
+# ADVISORY AI READINESS EVALUATOR & ANNOTATION OVERRIDE MERGE
 # =============================================================================
-def ai_tier_to_seed_status(tier: Optional[str]) -> str:
-    """Maps AI readiness_tier to initial collapsed readiness_status seed."""
-    t = (tier or "").strip()
-    if t in ("Ready", "Prep_Startable"):
-        return "Ready_For_Prep"
-    return "Incomplete"
-
-
 def evaluate_readiness(
     checklist_results: List[dict],
     extra_uploads: Optional[List[dict]],
@@ -783,37 +768,6 @@ def recompute_effective_reconciliation_stats(
     return readiness_tier, blocker_count
 
 
-def seed_workflow_readiness_from_ai(
-    conn: sqlite3.Connection,
-    qbo_id: str,
-    tax_year: str,
-    ai_readiness_tier: str,
-) -> str:
-    """
-    Seeds `client_workflow.readiness_status` from AI's initial assessment ONLY when
-    no human readiness override has been recorded (`readiness_override_by IS NULL`).
-    Never overwrites human-owned readiness on re-scans.
-    """
-    ensure_workflow_row(conn, qbo_id, tax_year)
-    seeded_status = ai_tier_to_seed_status(ai_readiness_tier)
-    now = utc_now_iso()
-    conn.execute(
-        """
-        UPDATE client_workflow
-        SET readiness_status = ?,
-            updated_at = ?
-        WHERE qbo_id = ? AND tax_year = ?
-          AND (readiness_override_by IS NULL OR readiness_override_by = '')
-        """,
-        (seeded_status, now, qbo_id, tax_year),
-    )
-    row = conn.execute(
-        "SELECT readiness_status FROM client_workflow WHERE qbo_id = ? AND tax_year = ?",
-        (qbo_id, tax_year),
-    ).fetchone()
-    return row["readiness_status"] if row else seeded_status
-
-
 # =============================================================================
 # SQLITE CONNECTION & CLEAN-SLATE SCHEMA MANAGER
 # =============================================================================
@@ -883,14 +837,10 @@ CREATE TABLE IF NOT EXISTS client_reconciliations (
 CREATE INDEX IF NOT EXISTS idx_reconciliations_tier
 ON client_reconciliations (tax_year, readiness_tier);
 
--- 3. Shared bridge: Human-owned readiness status, queue flags, and archive lock
+-- 3. Shared bridge: Lifecycle stage (single source of truth), queue flags, and archive lock
 CREATE TABLE IF NOT EXISTS client_workflow (
     qbo_id TEXT NOT NULL,
     tax_year TEXT NOT NULL,
-    readiness_status TEXT NOT NULL DEFAULT 'Incomplete'
-        CHECK (readiness_status IN ('Incomplete', 'Ready_For_Prep', 'In_Progress', 'Done')),
-    readiness_override_by TEXT,
-    readiness_override_at TEXT,
     lifecycle_stage TEXT NOT NULL DEFAULT 'Intake'
         CHECK (lifecycle_stage IN ('Intake', 'Ready_For_Prep', 'In_Prep', 'Review', 'Filed_Archived')),
     assigned_preparer TEXT,
@@ -913,7 +863,7 @@ CREATE TABLE IF NOT EXISTS client_workflow (
 );
 
 CREATE INDEX IF NOT EXISTS idx_workflow_queue
-ON client_workflow (tax_year, refresh_pending, pa_event_pending, readiness_status);
+ON client_workflow (tax_year, refresh_pending, pa_event_pending, lifecycle_stage);
 
 -- 4. CGI-owned: TA disposition, optional doc_class override, TA note, BU inclusion, manual #
 CREATE TABLE IF NOT EXISTS preparer_annotations (
@@ -1013,7 +963,7 @@ def upsert_engaged_client(
 ) -> bool:
     """
     Inserts or updates a signed engagement record in `engaged_clients` and guarantees
-    a corresponding `client_workflow` row exists (defaulting to 'Incomplete').
+    a corresponding `client_workflow` row exists (defaulting to 'Intake').
     """
     if not qbo_id or not tax_year or not client_name or not sp_folder:
         raise ValueError(
@@ -1083,13 +1033,13 @@ def get_engaged_client(
 
 
 def ensure_workflow_row(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> None:
-    """Idempotently creates a default client_workflow row starting at Incomplete."""
+    """Idempotently creates a default client_workflow row starting at Intake."""
     now = utc_now_iso()
     conn.execute(
         """
         INSERT OR IGNORE INTO client_workflow
-            (qbo_id, tax_year, readiness_status, lifecycle_stage, updated_at)
-        VALUES (?, ?, 'Incomplete', 'Intake', ?)
+            (qbo_id, tax_year, lifecycle_stage, updated_at)
+        VALUES (?, ?, 'Intake', ?)
         """,
         (qbo_id, tax_year, now),
     )

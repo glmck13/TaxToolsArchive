@@ -39,9 +39,6 @@ def main() -> None:
                 e.client_name,
                 e.sp_folder,
                 w.lifecycle_stage,
-                w.readiness_status,
-                w.readiness_override_by,
-                w.readiness_override_at,
                 w.assigned_preparer,
                 w.refresh_pending,
                 w.pa_event_pending,
@@ -75,12 +72,11 @@ def main() -> None:
         conn.close()
 
     clients = []
-    valid_statuses = {"Incomplete", "Ready_For_Prep", "In_Progress", "Done"}
     status_to_count_key = {
-        "Incomplete": "incomplete",
+        "Intake": "incomplete",
         "Ready_For_Prep": "ready_for_prep",
-        "In_Progress": "in_progress",
-        "Done": "done",
+        "In_Prep": "in_progress",
+        "Review": "done",
         "Filed_Archived": "filed_archived",
     }
 
@@ -97,7 +93,6 @@ def main() -> None:
     for row in rows:
         qid = str(row["qbo_id"])
         stage = row["lifecycle_stage"]
-        readiness_status = row["readiness_status"]
         is_scanned = row["last_scanned_at"] is not None
         tier = row["readiness_tier"] if is_scanned else "Not_Scanned"
         blocker_cnt = int(row["blocker_count"] or 0)
@@ -116,14 +111,7 @@ def main() -> None:
         ref_pend = bool(row["refresh_pending"])
         pa_pend = bool(row["pa_event_pending"])
 
-        if stage == "Filed_Archived":
-            effective_status = "Filed_Archived"
-        elif readiness_status in valid_statuses:
-            effective_status = readiness_status
-        elif tier == "Ready":
-            effective_status = "Ready_For_Prep"
-        else:
-            effective_status = "Incomplete"
+        effective_status = stage if stage in status_to_count_key else "Intake"
 
         counts["total_clients"] += 1
         counts[status_to_count_key[effective_status]] += 1
@@ -137,9 +125,6 @@ def main() -> None:
                 "sp_folder": row["sp_folder"],
                 "checklist_source": checklist_source,
                 "readiness_tier": tier,
-                "readiness_status": readiness_status,
-                "readiness_override_by": row["readiness_override_by"],
-                "readiness_override_at": row["readiness_override_at"],
                 "blocker_count": blocker_cnt,
                 "matched_count": matched_cnt,
                 "partial_count": partial_cnt,

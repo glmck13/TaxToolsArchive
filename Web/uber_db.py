@@ -6,8 +6,8 @@ Inspection Subcommands:
   summary                                     High-level table counts, readiness breakdown, and workflow queue
   schema [table]                              Print live SQLite DDL (tables & indexes) from sqlite_master
   check                                       Run PRAGMA integrity_check and foreign_key_check
-  list [--readiness <status>]                 List all engaged clients for the target tax year
-  diff-readiness                              Show clients where human readiness differs from AI seed/tier
+  list [--readiness <stage>]                  List all engaged clients for the target tax year
+  diff-readiness                              Show clients where human lifecycle_stage differs from AI seed/tier
   show <qbo_id> [--json]                      Inspect full state (engaged, workflow, recon, files, annotations, recipes, aliases)
   recon <qbo_id> [--class <code>] [--hide-k] [--nuggets]
                                               Pretty-print checklist & extra uploads reconciliation with A-K doc_class
@@ -18,15 +18,15 @@ Inspection Subcommands:
 
 Patch & Maintenance Subcommands:
   init [--reset]                              Create uber_state.db and initialize schema (optional --reset wipes existing)
-  add-client <qbo_id> [<qbo_id> ...]          Manually enroll one or more engaged clients (defaults to Incomplete)
-  set-readiness <qbo_id> <status>             Set collapsed client_workflow readiness (Incomplete, Ready_For_Prep, In_Progress, Done)
+  add-client <qbo_id> [<qbo_id> ...]          Manually enroll one or more engaged clients (defaults to Intake)
+  set-readiness <qbo_id> <status>             Map legacy readiness label to lifecycle_stage (Incomplete, Ready_For_Prep, In_Progress, Done)
   queue-refresh <qbo_id> [<qbo_id> ...]         Flag client_workflow.refresh_pending = 1 for immediate daemon pickup
   set-pa-flag <qbo_id> <0|1>                  Set or clear client_workflow.pa_event_pending
   clear-error [<qbo_id> | --all]              Clear client_workflow.last_error without resetting cache
   set-annotation <qbo_id> <item_key>          Create or update a preparer_annotations row (including optional --doc-class)
   clear-annotation <qbo_id> <key>             Delete a preparer_annotations row (or --all for client)
   clear-recipe <qbo_id> [<key> <rel_path>]    Delete a bu_recipes row (or --all for client)
-  reset-client <qbo_id> [<qbo_id> ...]          Purge cached extractions & reconciliation, reset to Incomplete + refresh
+  reset-client <qbo_id> [<qbo_id> ...]          Purge cached extractions & reconciliation, reset to Intake + refresh
   delete-client <qbo_id> --yes                Cascade-delete client from engaged_clients and all child tables
   vacuum                                      Checkpoint WAL and run VACUUM on uber_state.db
   sql "<query>"                               Execute an ad-hoc read/write SQL statement (commits if write)
@@ -90,6 +90,13 @@ VALID_READINESS_STATUSES = getattr(
     "VALID_READINESS_STATUSES",
     {"Incomplete", "Ready_For_Prep", "In_Progress", "Done"},
 )
+
+LEGACY_STATUS_TO_STAGE: Dict[str, str] = {
+    "Incomplete": "Intake",
+    "Ready_For_Prep": "Ready_For_Prep",
+    "In_Progress": "In_Prep",
+    "Done": "Review",
+}
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -158,7 +165,9 @@ def _pretty_json(raw_text: str, indent: int = 2) -> str:
         return raw_text
 
 
-def _load_recon_payload(conn: sqlite3.Connection, qbo_id: str, tax_year: str) -> Tuple[Optional[sqlite3.Row], Optional[dict]]:
+def _load_recon_payload(
+    conn: sqlite3.Connection, qbo_id: str, tax_year: str
+) -> Tuple[Optional[sqlite3.Row], Optional[dict]]:
     rec = conn.execute(
         """
         SELECT state_hash, readiness_tier, blocker_count, matched_count, partial_count,
@@ -186,11 +195,11 @@ def _doc_class_sort_key(code: str) -> Tuple[int, str]:
     return (len(DOC_CLASS_ORDER), c or "?")
 
 
-def _ai_tier_to_seed_status(tier: Optional[str]) -> str:
+def _ai_tier_to_seed_stage(tier: Optional[str]) -> str:
     t = (tier or "").strip()
     if t in ("Ready", "Prep_Startable"):
         return "Ready_For_Prep"
-    return "Incomplete"
+    return "Intake"
 
 
 # =============================================================================
@@ -260,13 +269,10 @@ def cmd_summary(conn: sqlite3.Connection, db_path: Path, tax_year: str) -> None:
         cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl} {where};", (tax_year,)).fetchone()[0]
         print(f"  {tbl:<24} {cnt}")
 
-    wf_cols = _table_columns(conn, "client_workflow")
-    status_col = "readiness_status" if "readiness_status" in wf_cols else "lifecycle_stage"
-
-    print(f"\nWorkflow Readiness Breakdown ({status_col}):")
-    statuses = conn.execute(
-        f"""
-        SELECT COALESCE({status_col}, 'Incomplete') AS st, COUNT(*) AS cnt
+    print("\nWorkflow Lifecycle Stage Breakdown (lifecycle_stage):")
+    stages = conn.execute(
+        """
+        SELECT COALESCE(lifecycle_stage, 'Intake') AS st, COUNT(*) AS cnt
         FROM client_workflow
         WHERE tax_year = ?
         GROUP BY st
@@ -274,8 +280,8 @@ def cmd_summary(conn: sqlite3.Connection, db_path: Path, tax_year: str) -> None:
         """,
         (tax_year,),
     ).fetchall()
-    if statuses:
-        for r in statuses:
+    if stages:
+        for r in stages:
             print(f"  {r['st']:<24} {r['cnt']}")
     else:
         print("  (none)")
@@ -317,22 +323,13 @@ def cmd_summary(conn: sqlite3.Connection, db_path: Path, tax_year: str) -> None:
 
 
 def cmd_list(conn: sqlite3.Connection, tax_year: str, readiness_filter: Optional[str]) -> None:
-    wf_cols = _table_columns(conn, "client_workflow")
-    status_col = "readiness_status" if "readiness_status" in wf_cols else "lifecycle_stage"
-    override_expr = (
-        "COALESCE(w.readiness_override_by, '')"
-        if "readiness_override_by" in wf_cols
-        else "''"
-    )
-
     rows = conn.execute(
-        f"""
+        """
         SELECT
             e.qbo_id,
             e.client_name,
             e.source_type,
-            COALESCE(w.{status_col}, 'Incomplete') AS readiness_status,
-            {override_expr} AS override_by,
+            COALESCE(w.lifecycle_stage, 'Intake') AS lifecycle_stage,
             COALESCE(r.readiness_tier, 'Unscanned') AS ai_tier,
             COALESCE(r.matched_count, 0) AS matched_count,
             COALESCE(r.total_slots, 0) AS total_slots,
@@ -356,14 +353,14 @@ def cmd_list(conn: sqlite3.Connection, tax_year: str, readiness_filter: Optional
 
     if readiness_filter:
         needle = readiness_filter.strip().lower()
-        rows = [r for r in rows if (r["readiness_status"] or "").lower() == needle]
+        rows = [r for r in rows if (r["lifecycle_stage"] or "").lower() == needle]
 
     if not rows:
         print(f"No engaged clients found for tax year {tax_year}.")
         return
 
     header = (
-        f"{'QBO':<6} {'SRC':<6} {'READINESS':<15} {'AI_SEED':<14} "
+        f"{'QBO':<6} {'SRC':<6} {'STAGE':<15} {'AI_SEED':<14} "
         f"{'SLOTS':<8} {'EXTRAS':<6} {'BU':<4} {'FLAGS':<9} CLIENT NAME"
     )
     print(header)
@@ -371,8 +368,6 @@ def cmd_list(conn: sqlite3.Connection, tax_year: str, readiness_filter: Optional
     for r in rows:
         slots_str = f"{r['matched_count']}/{r['total_slots']}"
         flags = []
-        if r["override_by"]:
-            flags.append("OVR")
         if r["archived_at"]:
             flags.append("ARCH")
         if r["refresh_pending"]:
@@ -383,28 +378,19 @@ def cmd_list(conn: sqlite3.Connection, tax_year: str, readiness_filter: Optional
             flags.append("ERR")
         flag_str = ",".join(flags) or "-"
         print(
-            f"{r['qbo_id']:<6} {r['source_type']:<6} {r['readiness_status']:<15} "
+            f"{r['qbo_id']:<6} {r['source_type']:<6} {r['lifecycle_stage']:<15} "
             f"{r['ai_tier']:<14} {slots_str:<8} {r['extra_uploads_count']:<6} "
             f"{r['bu_count']:<4} {flag_str:<9} {r['client_name']}"
         )
 
 
 def cmd_diff_readiness(conn: sqlite3.Connection, tax_year: str) -> None:
-    wf_cols = _table_columns(conn, "client_workflow")
-    status_col = "readiness_status" if "readiness_status" in wf_cols else "lifecycle_stage"
-    override_expr = (
-        "COALESCE(w.readiness_override_by, '')"
-        if "readiness_override_by" in wf_cols
-        else "''"
-    )
-
     rows = conn.execute(
-        f"""
+        """
         SELECT
             e.qbo_id,
             e.client_name,
-            COALESCE(w.{status_col}, 'Incomplete') AS human_status,
-            {override_expr} AS override_by,
+            COALESCE(w.lifecycle_stage, 'Intake') AS lifecycle_stage,
             r.readiness_tier AS ai_tier,
             r.matched_count,
             r.total_slots
@@ -421,21 +407,20 @@ def cmd_diff_readiness(conn: sqlite3.Connection, tax_year: str) -> None:
 
     diffs = []
     for r in rows:
-        expected_seed = _ai_tier_to_seed_status(r["ai_tier"])
-        if r["human_status"] != expected_seed or r["override_by"]:
+        expected_seed = _ai_tier_to_seed_stage(r["ai_tier"])
+        if r["lifecycle_stage"] != expected_seed:
             diffs.append((r, expected_seed))
 
     if not diffs:
-        print(f"No readiness overrides or AI divergences for tax year {tax_year}.")
+        print(f"No lifecycle_stage divergences from AI seed for tax year {tax_year}.")
         return
 
-    print(f"Readiness overrides / AI divergences ({len(diffs)}):")
+    print(f"Lifecycle stage vs AI seed divergences ({len(diffs)}):")
     for r, expected_seed in diffs:
-        ovr = f"by={r['override_by']}" if r["override_by"] else "seeded"
         print(
-            f"  QBO {r['qbo_id']:<5} | human={r['human_status']:<14} | "
+            f"  QBO {r['qbo_id']:<5} | stage={r['lifecycle_stage']:<14} | "
             f"ai={r['ai_tier']:<14} (seed={expected_seed:<14}) | "
-            f"{r['matched_count']}/{r['total_slots']} | {ovr} | {r['client_name']}"
+            f"{r['matched_count']}/{r['total_slots']} | {r['client_name']}"
         )
 
 
@@ -813,8 +798,6 @@ def cmd_add_client(
             sp_folder = sp_folder or entry["matched_sp_folder"]
         resolved.append((qid, client_name, sp_folder))
 
-    wf_cols = _table_columns(conn, "client_workflow")
-    has_readiness = "readiness_status" in wf_cols
     now = utc_now_iso()
 
     with conn:
@@ -827,35 +810,21 @@ def cmd_add_client(
                 sp_folder=sp_folder,
                 source_type="manual",
             )
-            if has_readiness:
-                conn.execute(
-                    """
-                    UPDATE client_workflow
-                    SET readiness_status = COALESCE(readiness_status, 'Incomplete'),
-                        refresh_pending = 1,
-                        refresh_requested_by = 'cli:add-client',
-                        refresh_requested_at = ?,
-                        updated_at = ?
-                    WHERE qbo_id = ? AND tax_year = ?;
-                    """,
-                    (now, now, qid, tax_year),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE client_workflow
-                    SET refresh_pending = 1,
-                        refresh_requested_by = 'cli:add-client',
-                        refresh_requested_at = ?,
-                        updated_at = ?
-                    WHERE qbo_id = ? AND tax_year = ?;
-                    """,
-                    (now, now, qid, tax_year),
-                )
+            conn.execute(
+                """
+                UPDATE client_workflow
+                SET refresh_pending = 1,
+                    refresh_requested_by = 'cli:add-client',
+                    refresh_requested_at = ?,
+                    updated_at = ?
+                WHERE qbo_id = ? AND tax_year = ?;
+                """,
+                (now, now, qid, tax_year),
+            )
             action = "Inserted" if inserted else "Updated"
             print(
                 f"[OK] {action} manual client ({qid}, {tax_year}): "
-                f"name={client_name!r}, folder={sp_folder!r} (Incomplete, refresh_pending=1)"
+                f"name={client_name!r}, folder={sp_folder!r} (Intake, refresh_pending=1)"
             )
 
 
@@ -866,7 +835,6 @@ def cmd_set_readiness(
     status: str,
     preparer: Optional[str],
     actor: str,
-    clear_override: bool,
 ) -> None:
     if status not in VALID_READINESS_STATUSES:
         die(
@@ -875,45 +843,24 @@ def cmd_set_readiness(
         )
     require_engaged(conn, qbo_id, tax_year)
 
-    wf_cols = _table_columns(conn, "client_workflow")
-    has_readiness = "readiness_status" in wf_cols
-    has_override = "readiness_override_by" in wf_cols and "readiness_override_at" in wf_cols
     now = utc_now_iso()
+    target_stage = LEGACY_STATUS_TO_STAGE.get(status, "Intake")
 
     with conn:
         ensure_workflow_row(conn, qbo_id, tax_year)
-        assignments = ["updated_at = ?"]
-        params: List[object] = [now]
+        assignments = ["lifecycle_stage = ?", "updated_at = ?"]
+        params: List[object] = [target_stage, now]
 
-        if has_readiness:
-            assignments.append("readiness_status = ?")
-            params.append(status)
-        if "lifecycle_stage" in wf_cols:
-            stage_map = {
-                "Incomplete": "Intake",
-                "Ready_For_Prep": "Ready_For_Prep",
-                "In_Progress": "In_Prep",
-                "Done": "Review",
-            }
-            assignments.append("lifecycle_stage = ?")
-            params.append(stage_map.get(status, "Intake"))
         if preparer is not None:
             assignments.append("assigned_preparer = ?")
             params.append(preparer.strip() or None)
-        if has_override:
-            if clear_override:
-                assignments.extend(["readiness_override_by = NULL", "readiness_override_at = NULL"])
-            else:
-                assignments.extend(["readiness_override_by = ?", "readiness_override_at = ?"])
-                params.extend([actor, now])
 
         params.extend([qbo_id, tax_year])
         conn.execute(
             f"UPDATE client_workflow SET {', '.join(assignments)} WHERE qbo_id = ? AND tax_year = ?;",
             params,
         )
-    mode = "cleared override" if clear_override else f"override by {actor}"
-    print(f"[OK] ({qbo_id}, {tax_year}) readiness -> {status} ({mode})")
+    print(f"[OK] ({qbo_id}, {tax_year}) lifecycle_stage -> {target_stage} (from {status}, by {actor})")
 
 
 def cmd_queue_refresh(conn: sqlite3.Connection, qbo_ids: List[str], tax_year: str) -> None:
@@ -1214,9 +1161,6 @@ def cmd_reset_client(conn: sqlite3.Connection, qbo_ids: List[str], tax_year: str
     for qid in clean_ids:
         require_engaged(conn, qid, tax_year)
 
-    wf_cols = _table_columns(conn, "client_workflow")
-    has_readiness = "readiness_status" in wf_cols
-    has_override = "readiness_override_by" in wf_cols and "readiness_override_at" in wf_cols
     now = utc_now_iso()
 
     with conn:
@@ -1231,29 +1175,22 @@ def cmd_reset_client(conn: sqlite3.Connection, qbo_ids: List[str], tax_year: str
             ).rowcount
             ensure_workflow_row(conn, qid, tax_year)
 
-            sets = [
-                "refresh_pending = 1",
-                "refresh_requested_by = 'cli:reset-client'",
-                "refresh_requested_at = ?",
-                "last_error = NULL",
-                "updated_at = ?",
-            ]
-            params: List[object] = [now, now]
-            if has_readiness:
-                sets.append("readiness_status = 'Incomplete'")
-            if "lifecycle_stage" in wf_cols:
-                sets.append("lifecycle_stage = 'Intake'")
-            if has_override:
-                sets.extend(["readiness_override_by = NULL", "readiness_override_at = NULL"])
-
-            params.extend([qid, tax_year])
             conn.execute(
-                f"UPDATE client_workflow SET {', '.join(sets)} WHERE qbo_id = ? AND tax_year = ?;",
-                params,
+                """
+                UPDATE client_workflow
+                SET lifecycle_stage = 'Intake',
+                    refresh_pending = 1,
+                    refresh_requested_by = 'cli:reset-client',
+                    refresh_requested_at = ?,
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE qbo_id = ? AND tax_year = ?;
+                """,
+                (now, now, qid, tax_year),
             )
             print(
                 f"[OK] Reset ({qid}, {tax_year}): deleted {del_files} file_extractions and "
-                f"{del_rec} client_reconciliations; readiness -> Incomplete + refresh_pending=1."
+                f"{del_rec} client_reconciliations; lifecycle_stage -> Intake + refresh_pending=1."
             )
 
 
@@ -1324,9 +1261,9 @@ def main() -> None:
     sub.add_parser("check", help="Run PRAGMA integrity_check and foreign_key_check")
 
     p_list = sub.add_parser("list", help="List all engaged clients for the target tax year")
-    p_list.add_argument("--readiness", help="Filter by readiness status")
+    p_list.add_argument("--readiness", help="Filter by lifecycle_stage")
 
-    sub.add_parser("diff-readiness", help="List clients with human overrides or AI seed divergences")
+    sub.add_parser("diff-readiness", help="List clients with lifecycle_stage vs AI seed divergences")
 
     p_show = sub.add_parser("show", help="Inspect full state for a single client")
     p_show.add_argument("qbo_id", help="QBO Customer ID")
@@ -1370,20 +1307,15 @@ def main() -> None:
     p_add.add_argument("--name", help="Override client_name (single QBO ID only)")
     p_add.add_argument("--folder", help="Override sp_folder (single QBO ID only)")
 
-    p_ready = sub.add_parser("set-readiness", help="Set collapsed client_workflow readiness status")
+    p_ready = sub.add_parser("set-readiness", help="Map legacy readiness label to lifecycle_stage")
     p_ready.add_argument("qbo_id", help="QBO Customer ID")
     p_ready.add_argument(
         "status",
         choices=sorted(VALID_READINESS_STATUSES),
-        help="Target readiness status",
+        help="Legacy readiness label to map into lifecycle_stage",
     )
     p_ready.add_argument("--preparer", help="Optional assigned_preparer initials/name")
     p_ready.add_argument("--actor", default="cli", help="Actor attribution (default: 'cli')")
-    p_ready.add_argument(
-        "--clear-override",
-        action="store_true",
-        help="Clear human readiness override so future AI scans may re-seed",
-    )
 
     p_q = sub.add_parser("queue-refresh", help="Flag client_workflow.refresh_pending = 1")
     p_q.add_argument("qbo_ids", nargs="+", help="One or more QBO Customer IDs")
@@ -1506,7 +1438,6 @@ def main() -> None:
                 args.status,
                 args.preparer,
                 args.actor.strip() or "cli",
-                args.clear_override,
             )
         elif args.cmd == "queue-refresh":
             cmd_queue_refresh(conn, args.qbo_ids, tax_year)

@@ -147,6 +147,7 @@ PRUNE_DIR_PREFIXES = (
     "tax return",
     "agreements & invoices",
     "agreements and invoices",
+    "archived",
     "_organized",
     ".",
 )

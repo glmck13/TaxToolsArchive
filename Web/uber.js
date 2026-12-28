@@ -1591,7 +1591,7 @@
                 row.itemKey
               )}" ${checkedAttr} ${disabledAttr}>
             </td>
-            <td style="text-align:center;white-space:nowrap;">${chkCell}</td>
+            <td>${chkCell}</td>
             <td>${renderTaxonomyCell(row, isArchived)}</td>
             <td>${renderSourceFileCell(row, isArchived)}</td>
             <td>${renderAiClassificationBadge(row.aiClassification)}</td>

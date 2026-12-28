@@ -1,68 +1,103 @@
 #!/usr/bin/env python3
 """
 Power Automate SharePoint File Upload Webhook Endpoint.
-Method:   POST
+Method:   GET (firewalled / unauthenticated, fail-fast, NPH-style headers)
 
-Validates the shared `X-Uber-Webhook-Secret` header (if configured),
-resolves the uploaded SharePoint folder path to a QBO Customer ID via qbosp.csv,
-verifies the client has an imported signed engagement for `tax_year`,
-and sets `pa_event_pending = 1` in `client_workflow` (unless the client is already
-locked in `Filed_Archived`). Returns 202 Accepted immediately.
+Requires REQUEST_METHOD == "GET" and both `sp_folder` and 4-digit `year` in
+QUERY_STRING, requires an existing SQLite DB file, resolves `sp_folder` via
+qbosp.csv, verifies a signed engagement, and sets `pa_event_pending = 1` in
+`client_workflow` unless locked in `Filed_Archived`. Emits raw HTTP/1.1 headers
+with Content-Length.
 """
 
-import hmac
+import json
 import os
+import sys
+from typing import Any, Dict
 
 from uber_core import (
     connect_db,
-    get_default_tax_year,
+    get_cgi_query_params,
+    get_db_path,
     get_engaged_client,
-    read_cgi_json_body,
     resolve_qbo_id_by_sp_folder,
-    send_error,
-    send_json,
     utc_now_iso,
 )
 
+_STATUS_TEXT = {
+    200: "200 OK",
+    202: "202 Accepted",
+    400: "400 Bad Request",
+    404: "404 Not Found",
+    405: "405 Method Not Allowed",
+    500: "500 Internal Server Error",
+}
+
+
+def _send_json(payload: Dict[str, Any], status_code: int = 200) -> None:
+    status_line = _STATUS_TEXT.get(status_code, f"{status_code} OK")
+    body = json.dumps(payload, ensure_ascii=False)
+    byte_length = len(body.encode("utf-8"))
+
+    sys.stdout.write(f"HTTP/1.1 {status_line}\r\n")
+    sys.stdout.write("Content-Type: application/json; charset=utf-8\r\n")
+    sys.stdout.write(f"Content-Length: {byte_length}\r\n")
+    sys.stdout.write("Cache-Control: no-store\r\n")
+    sys.stdout.write("\r\n")
+    sys.stdout.write(body)
+    sys.stdout.flush()
+
+
+def _send_error(message: str, status_code: int = 400) -> None:
+    _send_json({"ok": False, "error": message}, status_code=status_code)
+
+
+def _send_ignored(qbo_id: str, tax_year: str, reason: str) -> None:
+    _send_json(
+        {
+            "ok": True,
+            "qbo_id": qbo_id,
+            "tax_year": tax_year,
+            "pa_event_pending": False,
+            "ignored_reason": reason,
+        },
+        status_code=200,
+    )
+
 
 def main() -> None:
-    expected_secret = (os.environ.get("UBER_WEBHOOK_SECRET") or "").strip()
-    if expected_secret:
-        provided_secret = (os.environ.get("HTTP_X_UBER_WEBHOOK_SECRET") or "").strip()
-        if not provided_secret or not hmac.compare_digest(expected_secret, provided_secret):
-            send_error("Invalid or missing webhook secret header.", status_code=401)
-            return
-
-    try:
-        payload = read_cgi_json_body()
-    except PermissionError as e:
-        send_error(str(e), status_code=405)
-        return
-    except Exception as e:
-        send_error(f"Invalid JSON payload: {e}", status_code=400)
+    method = os.environ["REQUEST_METHOD"].strip().upper()
+    if method != "GET":
+        _send_error(f"Method '{method}' not allowed. Expected GET.", status_code=405)
         return
 
-    # Accept flexible Power Automate payload keys (`sp_folder`, `folder_path`, or `full_path`)
-    raw_folder = (
-        payload.get("sp_folder")
-        or payload.get("folder_path")
-        or payload.get("full_path")
-        or ""
-    ).strip()
+    params = get_cgi_query_params()
+    if "sp_folder" not in params:
+        _send_error("Missing required 'sp_folder' query parameter.", status_code=400)
+        return
+
+    raw_folder = params["sp_folder"].strip()
     if not raw_folder:
-        send_error("Missing required 'sp_folder' field in webhook payload.", status_code=400)
+        _send_error("Empty 'sp_folder' query parameter.", status_code=400)
         return
 
-    tax_year = str(payload.get("tax_year") or get_default_tax_year()).strip()
-
-    try:
-        map_entry = resolve_qbo_id_by_sp_folder(raw_folder)
-    except Exception as e:
-        send_error(f"Mapping lookup failed: {e}", status_code=500)
+    if "year" not in params:
+        _send_error("Missing required 'year' query parameter.", status_code=400)
         return
 
+    tax_year = params["year"].strip()
+    if not tax_year.isdigit() or len(tax_year) != 4:
+        _send_error("Invalid 'year' query parameter. Expected a 4-digit year.", status_code=400)
+        return
+
+    db_path = get_db_path()
+    if not db_path.is_file():
+        _send_error(f"Database file not found at '{db_path}'.", status_code=500)
+        return
+
+    map_entry = resolve_qbo_id_by_sp_folder(raw_folder)
     if not map_entry:
-        send_error(
+        _send_error(
             f"No QBO customer mapping found in qbosp.csv for SharePoint folder '{raw_folder}'.",
             status_code=404,
         )
@@ -71,20 +106,15 @@ def main() -> None:
     qbo_id = map_entry["qbo_id"]
     now_iso = utc_now_iso()
 
-    conn = connect_db()
+    conn = connect_db(db_path)
     try:
         with conn:
             engaged = get_engaged_client(conn, qbo_id, tax_year)
             if not engaged:
-                send_json(
-                    {
-                        "ok": True,
-                        "qbo_id": qbo_id,
-                        "tax_year": tax_year,
-                        "pa_event_pending": False,
-                        "ignored_reason": "Client does not have an imported signed engagement for this tax year.",
-                    },
-                    status_code=200,
+                _send_ignored(
+                    qbo_id,
+                    tax_year,
+                    "Client does not have an imported signed engagement for this tax year.",
                 )
                 return
 
@@ -92,22 +122,16 @@ def main() -> None:
                 "SELECT lifecycle_stage FROM client_workflow WHERE qbo_id = ? AND tax_year = ?",
                 (qbo_id, tax_year),
             ).fetchone()
-
             if not row:
                 raise RuntimeError(
                     f"Data integrity violation: engaged_client ({qbo_id}, {tax_year}) is missing its client_workflow row."
                 )
 
             if row["lifecycle_stage"] == "Filed_Archived":
-                send_json(
-                    {
-                        "ok": True,
-                        "qbo_id": qbo_id,
-                        "tax_year": tax_year,
-                        "pa_event_pending": False,
-                        "ignored_reason": "Client return is locked in Filed_Archived state.",
-                    },
-                    status_code=200,
+                _send_ignored(
+                    qbo_id,
+                    tax_year,
+                    "Client return is locked in Filed_Archived state.",
                 )
                 return
 
@@ -124,7 +148,7 @@ def main() -> None:
     finally:
         conn.close()
 
-    send_json(
+    _send_json(
         {
             "ok": True,
             "qbo_id": qbo_id,
@@ -140,6 +164,4 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        send_error(f"Unhandled server error: {exc}", status_code=500)
-
-
+        _send_error(f"Unhandled server error: {exc}", status_code=500)

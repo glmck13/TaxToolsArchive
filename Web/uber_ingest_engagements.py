@@ -89,6 +89,11 @@ FBAR_ADDON_SLOT = {
 }
 
 
+def debug_log(enabled: bool, message: str) -> None:
+    if enabled:
+        print(f"[DEBUG] {message}", file=sys.stderr)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Import signed engagements (and optional forced QBO IDs) into uber_state.db."
@@ -120,6 +125,11 @@ def parse_args() -> argparse.Namespace:
         "--dry-run",
         action="store_true",
         help="Validate engagements, services_template.md, and qbosp.csv without writing.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print detailed per-file exclusion, validation, and checklist decisions to stderr.",
     )
     return parser.parse_args()
 
@@ -299,6 +309,7 @@ def ensure_synthetic_checklist(
     rows: list,
     addon_slots_by_id: Dict[str, dict],
     dry_run: bool = False,
+    debug: bool = False,
 ) -> bool:
     """
     Creates `$DOCUMENT_ROOT/checklists/{qbo_id}.json` with `checklist_source: "synthetic"`
@@ -309,6 +320,7 @@ def ensure_synthetic_checklist(
     checklists_dir = doc_root / "checklists"
     checklist_path = checklists_dir / f"{qbo_id}.json"
     if checklist_path.exists():
+        debug_log(debug, f"QBO #{qbo_id}: existing checklist found at '{checklist_path}', skipping synthetic creation.")
         return False
 
     template_data = load_template_checklist_data(doc_root, entity_type)
@@ -329,7 +341,8 @@ def ensure_synthetic_checklist(
     ]
 
     existing_texts = {doc["text"] for doc in normalized_docs}
-    for addon in build_service_addon_slots(rows, addon_slots_by_id):
+    addons = build_service_addon_slots(rows, addon_slots_by_id)
+    for addon in addons:
         if addon["text"] not in existing_texts:
             normalized_docs.append(addon)
             existing_texts.add(addon["text"])
@@ -358,11 +371,17 @@ def ensure_synthetic_checklist(
         tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp_path.replace(checklist_path)
 
+    debug_log(
+        debug,
+        f"QBO #{qbo_id}: {'would create' if dry_run else 'created'} synthetic checklist "
+        f"'{checklist_path}' (entity_type={entity_type}, items={len(normalized_docs)}, addons={len(addons)}).",
+    )
     return True
 
 
 def main() -> int:
     args = parse_args()
+    debug = args.debug
 
     try:
         forced_qbo_ids = normalize_forced_qbo_ids(args.qbo_ids)
@@ -373,13 +392,21 @@ def main() -> int:
         services_template_path = args.services_template or (doc_root / "cgi" / "services_template.md")
         id_to_heading, return_prep_ids, addon_slots_by_id = load_service_catalog(services_template_path)
         qbosp_map = load_qbosp_mapping(doc_root)
+        debug_log(
+            debug,
+            f"Startup OK: doc_root='{doc_root}', engagements_dir='{engagements_dir}', "
+            f"services={len(id_to_heading)}, return_prep_ids={sorted(return_prep_ids)}, "
+            f"qbosp_entries={len(qbosp_map)}, forced_qbo_ids={sorted(forced_qbo_ids)}.",
+        )
     except Exception as exc:
         print(f"[ERROR] Startup validation failed: {exc}", file=sys.stderr)
         return 1
 
-    json_files = sorted(
-        p for p in engagements_dir.glob("*.json") if not p.name.endswith("_meta.json")
-    )
+    all_json = sorted(engagements_dir.glob("*.json"))
+    meta_skipped = [p.name for p in all_json if p.name.endswith("_meta.json")]
+    for name in meta_skipped:
+        debug_log(debug, f"SKIP {name}: ignored (*_meta.json).")
+    json_files = [p for p in all_json if not p.name.endswith("_meta.json")]
 
     scanned_count = 0
     signed_count = 0
@@ -404,7 +431,11 @@ def main() -> int:
 
             adobe_completed_at = str(data.get("adobe_completed_at") or "").strip()
             if not adobe_completed_at and not is_forced:
-                # Unsigned / pending engagement — ignore cleanly unless explicitly forced via CLI
+                debug_log(
+                    debug,
+                    f"SKIP {filepath.name}: unsigned (adobe_completed_at is empty) and not in forced IDs "
+                    f"(fn_qbo_id={fn_qbo_id!r}, json_qbo_id={json_qbo_id!r}).",
+                )
                 continue
 
             if not fn_match:
@@ -418,6 +449,12 @@ def main() -> int:
                 signed_count += 1
             if qbo_id in forced_qbo_ids:
                 forced_matched_ids.add(qbo_id)
+            if json_qbo_id and json_qbo_id != qbo_id:
+                debug_log(
+                    debug,
+                    f"WARN {filepath.name}: JSON qbo_id={json_qbo_id!r} differs from filename qbo_id={qbo_id!r}; "
+                    f"using filename qbo_id.",
+                )
 
             effective_completed_at = adobe_completed_at or "manual_cli_override"
             engagement_id = str(data.get("engagement_id") or fn_engagement_id).strip()
@@ -446,6 +483,12 @@ def main() -> int:
                 filename=filepath.name,
             )
 
+            debug_log(
+                debug,
+                f"KEEP {filepath.name}: qbo_id={qbo_id}, years={tax_years}, entity_type={entity_type}, "
+                f"forced={is_forced}, completed_at={effective_completed_at!r}, client={client_name!r}.",
+            )
+
             validated_records.append(
                 (
                     qbo_id,
@@ -459,10 +502,12 @@ def main() -> int:
                 )
             )
         except Exception as exc:
+            debug_log(debug, f"ERROR/EXCLUDE {filepath.name}: {type(exc).__name__}: {exc}")
             errors.append(f"{filepath.name}: {exc}")
 
     missing_forced = sorted(forced_qbo_ids - forced_matched_ids)
     for missing_id in missing_forced:
+        debug_log(debug, f"MISSING forced QBO #{missing_id} in '{engagements_dir}'.")
         errors.append(
             f"Forced QBO #{missing_id}: no matching '{{qbo_id}}_{{engagement_id}}.json' "
             f"file found in '{engagements_dir}'."
@@ -475,6 +520,7 @@ def main() -> int:
 
     if validated_records:
         if args.dry_run:
+            debug_log(debug, f"Dry-run: validating {len(validated_records)} record(s) without DB writes.")
             for (
                 qbo_id,
                 tax_years,
@@ -494,6 +540,7 @@ def main() -> int:
                     rows=rows,
                     addon_slots_by_id=addon_slots_by_id,
                     dry_run=True,
+                    debug=debug,
                 ):
                     dry_run_seeded_qbo_ids.add(qbo_id)
                     synthetic_created_count += 1
@@ -521,6 +568,10 @@ def main() -> int:
                                 source_engagement_id=engagement_id,
                                 adobe_completed_at=effective_completed_at,
                             )
+                            debug_log(
+                                debug,
+                                f"DB upsert ({qbo_id}, {tax_year}): {'inserted' if is_new else 'updated'}.",
+                            )
                             if is_new:
                                 inserted_count += 1
                             else:
@@ -535,10 +586,13 @@ def main() -> int:
                             rows=rows,
                             addon_slots_by_id=addon_slots_by_id,
                             dry_run=False,
+                            debug=debug,
                         ):
                             synthetic_created_count += 1
             finally:
                 conn.close()
+    else:
+        debug_log(debug, "No validated_records to upsert into DB.")
 
     mode_prefix = "[DRY RUN] " if args.dry_run else ""
     forced_summary = f", forced_matched={len(forced_matched_ids)}/{len(forced_qbo_ids)}" if forced_qbo_ids else ""

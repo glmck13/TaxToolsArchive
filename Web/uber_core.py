@@ -314,10 +314,10 @@ def load_qbosp_mapping(doc_root: Optional[Path] = None) -> Dict[str, dict]:
             qbo_name = (row.get("qbo_name") or "").strip()
             raw_folder = (row.get("matched_sp_folder") or "").strip()
             if not qbo_name or not raw_folder:
-                sys.stderr.write(
-                    f"[WARNING] Incomplete mapping for QBO ID '{qbo_id}' on line {line_num} "
-                    f"of '{csv_path}' (qbo_name={qbo_name!r}, raw_folder={raw_folder!r}) — skipping.\n"
-                )
+                #sys.stderr.write(
+                #    f"[WARNING] Incomplete mapping for QBO ID '{qbo_id}' on line {line_num} "
+                #    f"of '{csv_path}' (qbo_name={qbo_name!r}, raw_folder={raw_folder!r}) — skipping.\n"
+                #)
                 continue
 
             if strip_shared_suffix:

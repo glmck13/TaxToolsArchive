@@ -16,7 +16,7 @@
 
   const LIFECYCLE_STAGES = [
     "Intake",
-    "Ready_For_Prep",
+    // "Ready_For_Prep",
     "In_Prep",
     "Review",
   ];
@@ -35,7 +35,7 @@
 
   const STAGE_LABELS = {
     Intake: "Intake",
-    Ready_For_Prep: "Ready For Prep",
+    // Ready_For_Prep: "Ready For Prep",
     In_Prep: "In Prep",
     Review: "Review",
     Filed_Archived: "Filed & Archived",
@@ -718,6 +718,11 @@
         const stageControl = renderRosterStageCell(row, stage);
 
         const flags = [];
+        const readinessTier = row.readiness_tier;
+        if (stage === "Intake" && readinessTier && readinessTier !== "Not_Scanned") {
+          const blockerCount = Number(row.blocker_count) || 0;
+          flags.push(renderAiReadinessBadge(readinessTier, blockerCount));
+        }
         if (row.refresh_pending) flags.push('<span class="badge badge-pending">Pending Update</span>');
         else if (row.pa_event_pending) flags.push('<span class="badge badge-muted">SP Queued</span>');
 

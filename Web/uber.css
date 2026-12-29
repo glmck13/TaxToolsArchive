@@ -512,27 +512,14 @@ textarea:focus {
   background-color: #dbeafe;
 }
 
-#rosterTable {
-  table-layout: fixed;
-}
-
-#rosterTable th:nth-child(2),
-#rosterTable td:nth-child(2) {
-  width: 15rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-#rosterTable th:nth-child(6),
-#rosterTable td:nth-child(6) {
-  width: 4.5rem;
+#rosterTable th:nth-child(4),
+#rosterTable td:nth-child(4) {
+  min-width: 18rem;
   white-space: nowrap;
 }
 
-#rosterTable th:nth-child(7),
-#rosterTable td:nth-child(7) {
-  width: 4.5rem;
-  white-space: nowrap;
+#rosterTable td:nth-child(4) > div {
+  flex-wrap: nowrap;
 }
 
 .roster-stage-select {
